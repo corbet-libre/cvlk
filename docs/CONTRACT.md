@@ -67,3 +67,16 @@ RDB/AOF warnings, eviction refusal, exact throttle behavior and contention, and
 2,000-record write/page/delete load, real CONFIG-hidden ACLs and an actual
 disposable backend restart. Upstream Attend/Lookup integration belongs to
 their later implementation layer and is not claimed here.
+
+Malformed adapter replies and record identity/deadline/index inconsistencies
+fence the handle as Unavailable. Reopen rechecks the same backend incarnation;
+callers then reconcile actual current records. Tests corrupt replies only after
+the real production script executes in disposable Valkey. They never replace
+storage logic or mint admission authority. Revision and quota-key encoding uses
+the maintained data-encoding implementation.
+
+The record clock fence is retained until the original physical expiry even if
+the injected clock first advances beyond that expiry. Its retention condition
+uses server TIME, while its high-water value records injected time. Moving the
+injected clock backward cannot revive a payload still awaiting native expiry.
+This never extends the original maximum live deadline or adds persistent state.

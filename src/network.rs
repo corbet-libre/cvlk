@@ -83,22 +83,7 @@ impl Network for RedisNetwork {
         .await
         .map_err(|_| Error::Unavailable)?
         .map_err(|_| Error::Unavailable)?;
-        let run_id = info
-            .lines()
-            .find_map(|line| line.strip_prefix("run_id:"))
-            .ok_or(Error::Unavailable)?
-            .trim()
-            .to_owned();
-        if run_id.len() != 40 || !run_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Error::Unavailable);
-        }
-        // Evicting recovering throttle buckets would manufacture quota.
-        if !info
-            .lines()
-            .any(|line| line.trim() == "maxmemory_policy:noeviction")
-        {
-            return Err(Error::Unavailable);
-        }
+        let run_id = validate_info(&info)?;
         let warnings = match (self.config("save").await, self.config("appendonly").await) {
             (Ok(save), Ok(aof)) if save.is_empty() && aof == "no" => vec![],
             (Ok(_), Ok(_)) => vec![Warning::PersistenceEnabled],
@@ -125,3 +110,28 @@ impl Network for RedisNetwork {
         .map_err(|_| Error::Unavailable)
     }
 }
+
+// Shared parsing of the actual server INFO response and damaged-response tests.
+fn validate_info(info: &str) -> Result<String, Error> {
+    let run_id = info
+        .lines()
+        .find_map(|line| line.strip_prefix("run_id:"))
+        .ok_or(Error::Unavailable)?
+        .trim()
+        .to_owned();
+    if run_id.len() != 40 || !run_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Unavailable);
+    }
+    // Evicting recovering throttle buckets would manufacture quota.
+    if !info
+        .lines()
+        .any(|line| line.trim() == "maxmemory_policy:noeviction")
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(run_id)
+}
+
+#[cfg(test)]
+#[path = "../tests/internal/network.rs"]
+mod tests;

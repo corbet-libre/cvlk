@@ -27,6 +27,10 @@ contention, expiry, configuration tests, throttle vectors and a 2,000-record loa
 exercise. This is a native server adapter; devices use cmmr's wasm-compatible port.
 No service deployment or registry publication.
 
+## Scope
+
+Implement the shared volatile Store and existing Throttle storage port on one service-supplied Valkey connection, with atomic bounded scripts, expiry and uncertain-write fencing. No member admission, quota policy, persistence fallback, connection credentials or domain registry.
+
 ## Continuous verification
 
 Dependency updates follow main and are tested against one CI-resolved lockfile.

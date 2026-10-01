@@ -65,7 +65,55 @@ impl Network for FaultNetwork {
             self.committed.notify_one();
             std::future::pending::<()>().await;
         }
-        Ok(reply)
+        // Corrupt only replies after the actual production script executed.
+        // No replacement storage or accepting domain verifier exists here.
+        if mode == 4 {
+            return Ok("[".into());
+        }
+        let mut value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        match mode {
+            5 => value["code"] = "unknown".into(),
+            6 => value["code"] = "unavailable".into(),
+            7 => value["items"]["item"] = "{".into(),
+            8..=11 | 13 | 14 => {
+                let mut body = write("entry", "g", 1, value["now"].as_u64().unwrap() + 5000).record;
+                match mode {
+                    8 | 14 => body.revision = Revision([0; 16]),
+                    9 => body.key = "wrong".into(),
+                    10 | 13 => body.deadline = Deadline::new(1).unwrap(),
+                    _ => body.indexes = vec!["other".into()],
+                }
+                value["items"] = serde_json::json!({"item":serde_json::to_string(&body).unwrap()});
+            }
+            12 => value["decision"] = "unknown".into(),
+            _ => {}
+        }
+        Ok(value.to_string())
+    }
+}
+// Reconnect to the actual disposable backend so run-id changes are observable.
+struct Reconnecting;
+impl Network for Reconnecting {
+    async fn health(&self) -> Result<Health, Error> {
+        RedisNetwork::new(connect().await, Duration::from_secs(5))?
+            .health()
+            .await
+    }
+    async fn invoke(
+        &self,
+        script: &'static str,
+        key: &str,
+        request: &str,
+    ) -> Result<String, Error> {
+        RedisNetwork::new(connect().await, Duration::from_secs(5))?
+            .invoke(script, key, request)
+            .await
+    }
+}
+struct MissingClock;
+impl Clock for MissingClock {
+    fn now(&self) -> Result<u64, Error> {
+        Err(Error::Unavailable)
     }
 }
 // Overrides only the network's shared server clock. All storage and rate logic
@@ -294,6 +342,41 @@ async fn real_backend_acceptance() {
     assert!(store.get("orphan").await.unwrap().is_none());
     assert!(store.get("lost").await.unwrap().is_some());
 
+    // Explicit maintenance removes expired logical capacity before native TTL.
+    let cleanup_clock = TestClock::new(start);
+    let cleanup = Valkey::open(
+        real.clone(),
+        Scope::new("maintenance", "suite").unwrap(),
+        limits(),
+        cleanup_clock.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleanup.maintain().await.unwrap(), 0);
+    cleanup
+        .compare_exchange(&[write("entry", "g", 1, start + 1)])
+        .await
+        .unwrap();
+    cleanup_clock.set(start + 1);
+    assert_eq!(cleanup.maintain().await.unwrap(), 1);
+    assert_eq!(cleanup.maintain().await.unwrap(), 0);
+    assert!(cleanup.get("entry").await.unwrap().is_none());
+    assert!(
+        cleanup
+            .page("visible", None, 2)
+            .await
+            .unwrap()
+            .records
+            .is_empty()
+    );
+
+    // The physical payload still has its original future PXAT deadline. A
+    // regressing caller clock must not make that logically expired body live.
+    cleanup_clock.set(start);
+    assert_eq!(cleanup.get("entry").await, Err(Error::ClockRegression));
+    cleanup_clock.set(start + 1);
+    assert!(cleanup.get("entry").await.unwrap().is_none());
+
     // Native automatic expiration, without application maintenance or a read.
     let at = unix_ms();
     let physical = Valkey::open(
@@ -326,8 +409,17 @@ async fn real_backend_acceptance() {
     .await
     .unwrap();
     assert!(fresh.get("entry").await.unwrap().is_none());
+    boundary_vectors(connection.clone(), start).await;
     throttle_vectors(connection.clone(), start).await;
     load_test(real.clone(), start).await;
+    let reconnecting = Valkey::open(
+        Arc::new(Reconnecting),
+        Scope::new("restart-check", "suite").unwrap(),
+        limits(),
+        TestClock::new(start),
+    )
+    .await
+    .unwrap();
     // Actual disposable backend restart, never a deployed service.
     let container =
         std::env::var("VALKEY_CONTAINER").expect("CI supplies its disposable service ID");
@@ -341,6 +433,9 @@ async fn real_backend_acceptance() {
     );
     assert_eq!(race.get("entry").await, Err(Error::Unavailable));
     assert!(race.reopen().await.is_err());
+    assert_eq!(reconnecting.get("entry").await, Err(Error::Unavailable));
+    assert_eq!(reconnecting.state(), State::Unavailable);
+    assert_eq!(reconnecting.reopen().await, Err(Error::Unavailable));
     let reconnected = Arc::new(RedisNetwork::new(connect().await, Duration::from_secs(5)).unwrap());
     let restarted = Valkey::open(
         reconnected,
@@ -480,5 +575,187 @@ async fn load_test(network: Arc<RedisNetwork>, start: u64) {
     println!(
         "2000 records: atomic write, index traversal and deletion in {:?}",
         timer.elapsed()
+    );
+}
+
+async fn boundary_vectors(connection: redis::aio::MultiplexedConnection, start: u64) {
+    assert!(RedisNetwork::new(connection.clone(), Duration::ZERO).is_err());
+    assert!(RedisNetwork::new(connection.clone(), Duration::from_secs(61)).is_err());
+    let network = Arc::new(RedisNetwork::new(connection.clone(), Duration::from_secs(5)).unwrap());
+    assert_eq!(format!("{network:?}"), "RedisNetwork([REDACTED])");
+    let health = network.health().await.unwrap();
+    assert!(!format!("{health:?}").contains(&health.run_id));
+    assert!(
+        Valkey::open(
+            network.clone(),
+            Scope::new("bounds", "suite").unwrap(),
+            Limits {
+                records: 0,
+                ..limits()
+            },
+            TestClock::new(start)
+        )
+        .await
+        .is_err()
+    );
+    let bad_scope: Scope =
+        serde_json::from_str(r#"{"community":"!","incarnation":"suite"}"#).unwrap();
+    assert!(
+        Valkey::open(network.clone(), bad_scope, limits(), TestClock::new(start))
+            .await
+            .is_err()
+    );
+    let missing_clock = Valkey::open(
+        network.clone(),
+        Scope::new("missing-clock", "suite").unwrap(),
+        limits(),
+        MissingClock,
+    )
+    .await
+    .unwrap();
+    assert_eq!(missing_clock.get("entry").await, Err(Error::Unavailable));
+    let clock = TestClock::new(start);
+    let store = Valkey::open(
+        network.clone(),
+        Scope::new("bounds", "suite").unwrap(),
+        limits(),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(format!("{store:?}"), "Valkey([REDACTED])");
+    assert!(store.get("!").await.is_err());
+    assert!(store.delete_generation("!").await.is_err());
+    assert!(store.page("!", None, 1).await.is_err());
+    assert!(store.page("visible", None, 0).await.is_err());
+    assert!(store.page("visible", None, 3).await.is_err());
+    clock.set(MAX_TIME + 1);
+    assert_eq!(store.get("entry").await, Err(Error::Invalid));
+    clock.set(MAX_TIME);
+    assert!(matches!(
+        store.page("visible", None, 1).await,
+        Err(Error::Invalid)
+    ));
+    store.close();
+    assert_eq!(store.reopen().await, Err(Error::Closed));
+    clock.set(start);
+    assert_eq!(store.get("entry").await, Err(Error::Closed));
+    for mode in (4..=11).chain([13, 14]) {
+        let faults = Arc::new(FaultNetwork {
+            real: RedisNetwork::new(connection.clone(), Duration::from_secs(5)).unwrap(),
+            mode: AtomicU8::new(mode),
+            committed: Notify::new(),
+        });
+        let store = Valkey::open(
+            faults.clone(),
+            Scope::new(format!("reply-{mode}"), "suite").unwrap(),
+            limits(),
+            TestClock::new(start),
+        )
+        .await
+        .unwrap();
+        let result = if matches!(mode, 11 | 13 | 14) {
+            store.page("visible", None, 1).await.map(|_| ())
+        } else {
+            store.get("entry").await.map(|_| ())
+        };
+        assert!(
+            matches!(result, Err(Error::Corrupt | Error::Unavailable)),
+            "mode {mode}: {result:?}"
+        );
+        assert_eq!(store.state(), State::Unavailable);
+        assert_eq!(store.get("entry").await, Err(Error::Unavailable));
+        faults.mode.store(0, Ordering::SeqCst);
+        store.reopen().await.unwrap();
+        assert!(store.get("entry").await.unwrap().is_none());
+    }
+    let expired = Valkey::open(
+        network.clone(),
+        Scope::new("old-time", "suite").unwrap(),
+        limits(),
+        TestClock::new(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        expired.compare_exchange(&[write("entry", "g", 1, 2)]).await,
+        Err(Error::Expired)
+    );
+    // Two legitimate handles with incompatible limits must not silently share a scope.
+    let first = Valkey::open(
+        network.clone(),
+        Scope::new("configuration", "suite").unwrap(),
+        limits(),
+        TestClock::new(start),
+    )
+    .await
+    .unwrap();
+    first
+        .compare_exchange(&[write("entry", "g", 1, start + 5000)])
+        .await
+        .unwrap();
+    let changed = Valkey::open(
+        network,
+        Scope::new("configuration", "suite").unwrap(),
+        Limits {
+            records: 3,
+            ..limits()
+        },
+        TestClock::new(start),
+    )
+    .await
+    .unwrap();
+    assert_eq!(changed.get("entry").await, Err(Error::Invalid));
+    assert_eq!(
+        first.get("entry").await.unwrap().unwrap().revision,
+        Revision([1; 16])
+    );
+
+    use cthl::{Limit, Throttle};
+    let faults = Arc::new(FaultNetwork {
+        real: RedisNetwork::new(connection, Duration::from_secs(5)).unwrap(),
+        mode: AtomicU8::new(0),
+        committed: Notify::new(),
+    });
+    let store = Arc::new(
+        Valkey::open(
+            faults.clone(),
+            Scope::new("quota-bounds", "suite").unwrap(),
+            limits(),
+            TestClock::new(start),
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(ThrottleStore::new(store.clone(), NonZeroUsize::new(1_000_001).unwrap()).is_err());
+    let backend = || ThrottleStore::new(store.clone(), NonZeroUsize::new(2).unwrap()).unwrap();
+    assert_eq!(format!("{:?}", backend()), "ThrottleStore([REDACTED])");
+    let policy = Limit::new(1, Duration::from_secs(1)).unwrap();
+    let foreign = Throttle::new("different", [("send", policy)], backend()).unwrap();
+    assert_eq!(
+        foreign.check(b"key", "send").await,
+        Err(cthl::Error::Store(cthl::StoreError::Unavailable))
+    );
+    let long = Throttle::new(
+        "quota-bounds",
+        [("send", Limit::new(1, Duration::from_secs(60)).unwrap())],
+        backend(),
+    )
+    .unwrap();
+    assert_eq!(
+        long.check(b"key", "send").await,
+        Err(cthl::Error::Store(cthl::StoreError::ClockOverflow))
+    );
+    let quota = Throttle::new("quota-bounds", [("send", policy)], backend()).unwrap();
+    faults.mode.store(12, Ordering::SeqCst);
+    assert_eq!(
+        quota.check(b"key", "send").await,
+        Err(cthl::Error::Store(cthl::StoreError::Unavailable))
+    );
+    faults.mode.store(0, Ordering::SeqCst);
+    store.close();
+    assert_eq!(
+        quota.check(b"key", "send").await,
+        Err(cthl::Error::Store(cthl::StoreError::Unavailable))
     );
 }

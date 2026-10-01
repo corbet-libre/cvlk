@@ -8,7 +8,8 @@ local info = redis.call('INFO', 'server')
 if not string.find(info, 'run_id:' .. q.run_id, 1, true) then return result('unavailable') end
 if not string.find(redis.call('INFO','memory'),'maxmemory_policy:noeviction',1,true) then return result('unavailable') end
 local t = redis.call('TIME')
-local now = math.max(q.now, tonumber(t[1])*1000 + math.floor(tonumber(t[2])/1000))
+local server_now = tonumber(t[1])*1000 + math.floor(tonumber(t[2])/1000)
+local now = math.max(q.now, server_now)
 local p = q.prefix
 local meta = KEYS[1]
 local ledger = p .. ':live'
@@ -25,7 +26,9 @@ if old and q.now < old.clock then return result('clock') end
 local ceiling = old and old.ceiling or 0
 local function observe()
   -- Even the clock/config fence expires. Reading never extends retention.
-  if ceiling > now then
+  -- A caller clock can lead server TIME. Preserve its high-water mark until
+  -- the original physical TTL, otherwise moving that clock back revives bodies.
+  if ceiling > server_now then
     redis.call('SET',meta,cjson.encode({config=config,clock=q.now,ceiling=ceiling}),'PXAT',ceiling)
   end
 end

@@ -21,3 +21,21 @@ Cargo.lock, with exactly one source per first-party crate. Dependabot maintains
 committed snapshots; CI refreshes once per run and retains the tested snapshot.
 Auto-merge requires protected main and successful substantive checks on the
 exact current Dependabot head. It never executes PR code with write permissions.
+
+The strict gate reads every DA and BRDA production source record emitted by
+upstream LLVM LCOV from the same test execution. Each must have positive hits;
+there are no production exclusions. Raw JSON and the original JSON diagnostic
+checker remain available. This is source coverage, not coverage of every generic
+instantiation; LLVM summary counters can retain an uncovered instantiation even
+when emitted source records have both outcomes. An empty line report refuses.
+A facade with no instrumentable branches still requires every emitted line.
+
+The shared policy checker also requires the same raw JSON file inventory,
+complete branch-location inventory and matching upstream summary metadata.
+Truncated, duplicate or malformed LCOV records fail before coverage is counted.
+
+Request construction retains the validated integer clock beside its JSON wire
+representation. Storage validation never reparses its own freshly constructed
+JSON to recover time. A page deadline adds at most 31,536,000,000 to at most
+2^53 - 1, which cannot overflow u64; Deadline still refuses values outside the
+supported range. The public tests exercise that upper-bound refusal.

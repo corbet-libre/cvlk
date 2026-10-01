@@ -139,12 +139,12 @@ impl<N: Network, C: Clock> Valkey<N, C> {
             }
         }
     }
-    fn request(&self, mode: &str) -> Result<Value, Error> {
+    fn request(&self, mode: &str) -> Result<(u64, Value), Error> {
         let now = self.clock.now()?;
         if now > MAX_TIME {
             return Err(Error::Invalid);
         }
-        Ok(json!({"mode":mode,"now":now,"limits":self.limits}))
+        Ok((now, json!({"mode":mode,"now":now,"limits":self.limits})))
     }
     fn decode(&self, body: &str) -> Result<Record, Error> {
         let decoded = (|| {
@@ -175,7 +175,7 @@ pub(crate) struct Reply {
     pub nanos: u32,
 }
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    data_encoding::HEXLOWER.encode(bytes)
 }
 impl<N: Network, C: Clock> Store for Valkey<N, C> {
     fn state(&self) -> State {
@@ -187,7 +187,7 @@ impl<N: Network, C: Clock> Store for Valkey<N, C> {
     }
     async fn get(&self, key: &str) -> Result<Option<Record>, Error> {
         validate_name(key)?;
-        let mut request = self.request("get")?;
+        let (_, mut request) = self.request("get")?;
         request["key"] = json!(key);
         let reply = self.execute(STORAGE, request).await?;
         let record = reply
@@ -200,17 +200,14 @@ impl<N: Network, C: Clock> Store for Valkey<N, C> {
             .as_ref()
             .is_some_and(|r| r.key != key || r.deadline.unix_ms() <= reply.now)
         {
+            self.status.store(2, Ordering::SeqCst);
             return Err(Error::Corrupt);
         }
         Ok(record)
     }
     async fn compare_exchange(&self, batch: &[Write]) -> Result<(), Error> {
-        let mut request = self.request("cas")?;
-        validate_batch(
-            batch,
-            self.limits,
-            request["now"].as_u64().ok_or(Error::Invalid)?,
-        )?;
+        let (now, mut request) = self.request("cas")?;
+        validate_batch(batch, self.limits, now)?;
         request["batch"]=json!(batch.iter().map(|w|json!({
             "key":w.record.key,"generation":w.record.generation,"revision":hex(&w.record.revision.0),
             "expected":w.expected.map(|r|hex(&r.0)),"deadline":w.record.deadline.unix_ms(),"indexes":w.record.indexes,
@@ -221,7 +218,7 @@ impl<N: Network, C: Clock> Store for Valkey<N, C> {
     }
     async fn delete_generation(&self, generation: &str) -> Result<usize, Error> {
         validate_name(generation)?;
-        let mut request = self.request("delete")?;
+        let (_, mut request) = self.request("delete")?;
         request["generation"] = json!(generation);
         Ok(self.execute(STORAGE, request).await?.count)
     }
@@ -235,13 +232,14 @@ impl<N: Network, C: Clock> Store for Valkey<N, C> {
         if limit == 0 || limit > self.limits.page {
             return Err(Error::Invalid);
         }
-        let mut request = self.request("page")?;
-        let now = request["now"].as_u64().ok_or(Error::Invalid)?;
+        let (now, mut request) = self.request("page")?;
         let deadline = if let Some(cursor) = cursor {
             cursor.check(&self.scope, index, now, self.limits)?;
             cursor.deadline()
         } else {
-            Deadline::new(now.checked_add(self.limits.ttl_ms).ok_or(Error::Invalid)?)?
+            // request bounds time by MAX_TIME; validated TTL is at most a year.
+            // Their sum fits u64; Deadline still enforces MAX_TIME.
+            Deadline::new(now + self.limits.ttl_ms)?
         };
         request["index"] = json!(index);
         request["after"] = json!(cursor.map_or("", Cursor::after));
@@ -257,6 +255,7 @@ impl<N: Network, C: Clock> Store for Valkey<N, C> {
             .iter()
             .any(|r| r.deadline.unix_ms() <= reply.now || !r.indexes.iter().any(|i| i == index))
         {
+            self.status.store(2, Ordering::SeqCst);
             return Err(Error::Corrupt);
         }
         let next = if records.len() == limit {
@@ -270,7 +269,7 @@ impl<N: Network, C: Clock> Store for Valkey<N, C> {
     }
     async fn maintain(&self) -> Result<usize, Error> {
         Ok(self
-            .execute(STORAGE, self.request("maintain")?)
+            .execute(STORAGE, self.request("maintain")?.1)
             .await?
             .count)
     }
