@@ -26,3 +26,9 @@ Real disposable Valkey CI runs the single cmmr conformance suite, faults,
 contention, expiry, configuration tests, throttle vectors and a 2,000-record load
 exercise. This is a native server adapter; devices use cmmr's wasm-compatible port.
 No service deployment or registry publication.
+
+## Continuous verification
+
+Dependency updates follow main and are tested against one CI-resolved lockfile.
+Line and branch coverage target 100%; failures remain blocking. See
+[the coverage contract](docs/COVERAGE.md) for measurement and exclusions.
