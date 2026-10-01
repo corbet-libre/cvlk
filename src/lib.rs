@@ -1,0 +1,280 @@
+//! Valkey implementation of the cmmr scoped storage contract, plus cthl's Store.
+#![forbid(unsafe_code)]
+mod network;
+mod throttle;
+pub use cmmr;
+use cmmr::*;
+pub use cthl;
+pub use network::{Health, Network, RedisNetwork, Warning};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
+pub use throttle::ThrottleStore;
+
+const STORAGE: &str = include_str!("storage.lua");
+
+pub(crate) struct Flight<'a> {
+    pub state: &'a AtomicU8,
+    pub armed: bool,
+}
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .state
+                .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+}
+
+/// One scoped adapter. Opening performs Checking; only a verified connection
+/// becomes Ready. Failure or cancellation fences the handle until reopen.
+pub struct Valkey<N, C> {
+    pub(crate) network: Arc<N>,
+    clock: C,
+    scope: Scope,
+    limits: Limits,
+    pub(crate) prefix: String,
+    pub(crate) run_id: String,
+    pub(crate) status: AtomicU8,
+    warnings: Vec<Warning>,
+}
+impl<N, C> fmt::Debug for Valkey<N, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Valkey([REDACTED])")
+    }
+}
+impl<N: Network, C: Clock> Valkey<N, C> {
+    pub async fn open(
+        network: Arc<N>,
+        scope: Scope,
+        limits: Limits,
+        clock: C,
+    ) -> Result<Self, Error> {
+        Scope::new(scope.community(), scope.incarnation())?;
+        let limits = limits.validate()?;
+        let health = network.health().await?;
+        let prefix = format!("cvlk:v1:{{{}:{}}}", scope.community(), scope.incarnation());
+        Ok(Self {
+            network,
+            clock,
+            scope,
+            limits,
+            prefix,
+            run_id: health.run_id,
+            status: AtomicU8::new(1),
+            warnings: health.warnings,
+        })
+    }
+    /// Always inspect/forward these static warnings at service startup.
+    /// Persistence is tolerated, never reconfigured or used as a refusal reason.
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+    /// Recheck after a lost reply, then reconcile current revisions. Restarted
+    /// Valkey needs a fresh service incarnation, not reopen of the old handle.
+    pub async fn reopen(&self) -> Result<Vec<Warning>, Error> {
+        if self.state() == State::Closed {
+            return Err(Error::Closed);
+        }
+        let health = self.network.health().await?;
+        if health.run_id != self.run_id {
+            return Err(Error::Unavailable);
+        }
+        self.status
+            .compare_exchange(2, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .ok();
+        Ok(health.warnings)
+    }
+    pub(crate) async fn execute(
+        &self,
+        script: &'static str,
+        mut request: Value,
+    ) -> Result<Reply, Error> {
+        match self.state() {
+            State::Closed => return Err(Error::Closed),
+            State::Unavailable => return Err(Error::Unavailable),
+            State::Ready => {}
+        }
+        let mut flight = Flight {
+            state: &self.status,
+            armed: true,
+        };
+        let health = self.network.health().await?;
+        if health.run_id != self.run_id {
+            return Err(Error::Unavailable);
+        }
+        request["run_id"] = json!(self.run_id);
+        request["prefix"] = json!(self.prefix);
+        let response = self
+            .network
+            .invoke(
+                script,
+                &format!("{}:meta", self.prefix),
+                &request.to_string(),
+            )
+            .await?;
+        let reply: Reply = serde_json::from_str(&response).map_err(|_| Error::Corrupt)?;
+        if reply.code == "corrupt" || reply.code == "unavailable" {
+            return Err(Error::Unavailable);
+        }
+        flight.armed = false;
+        match reply.code.as_str() {
+            "ok" => Ok(reply),
+            "conflict" => Err(Error::Conflict),
+            "capacity" => Err(Error::Capacity),
+            "expired" => Err(Error::Expired),
+            "clock" => Err(Error::ClockRegression),
+            "invalid" => Err(Error::Invalid),
+            _ => {
+                self.status.store(2, Ordering::SeqCst);
+                Err(Error::Corrupt)
+            }
+        }
+    }
+    fn request(&self, mode: &str) -> Result<Value, Error> {
+        let now = self.clock.now()?;
+        if now > MAX_TIME {
+            return Err(Error::Invalid);
+        }
+        Ok(json!({"mode":mode,"now":now,"limits":self.limits}))
+    }
+    fn decode(&self, body: &str) -> Result<Record, Error> {
+        let decoded = (|| {
+            let record: Record = serde_json::from_str(body).map_err(|_| Error::Corrupt)?;
+            record.validate(self.limits).map_err(|_| Error::Corrupt)?;
+            Ok(record)
+        })();
+        if decoded.is_err() {
+            self.status.store(2, Ordering::SeqCst);
+        }
+        decoded
+    }
+}
+#[derive(Deserialize)]
+pub(crate) struct Reply {
+    pub code: String,
+    #[serde(default)]
+    pub items: BTreeMap<String, String>,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub now: u64,
+    #[serde(default)]
+    pub decision: String,
+    #[serde(default)]
+    pub seconds: u64,
+    #[serde(default)]
+    pub nanos: u32,
+}
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+impl<N: Network, C: Clock> Store for Valkey<N, C> {
+    fn state(&self) -> State {
+        match self.status.load(Ordering::SeqCst) {
+            0 => State::Closed,
+            1 => State::Ready,
+            _ => State::Unavailable,
+        }
+    }
+    async fn get(&self, key: &str) -> Result<Option<Record>, Error> {
+        validate_name(key)?;
+        let mut request = self.request("get")?;
+        request["key"] = json!(key);
+        let reply = self.execute(STORAGE, request).await?;
+        let record = reply
+            .items
+            .values()
+            .next()
+            .map(|v| self.decode(v))
+            .transpose()?;
+        if record
+            .as_ref()
+            .is_some_and(|r| r.key != key || r.deadline.unix_ms() <= reply.now)
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(record)
+    }
+    async fn compare_exchange(&self, batch: &[Write]) -> Result<(), Error> {
+        let mut request = self.request("cas")?;
+        validate_batch(
+            batch,
+            self.limits,
+            request["now"].as_u64().ok_or(Error::Invalid)?,
+        )?;
+        request["batch"]=json!(batch.iter().map(|w|json!({
+            "key":w.record.key,"generation":w.record.generation,"revision":hex(&w.record.revision.0),
+            "expected":w.expected.map(|r|hex(&r.0)),"deadline":w.record.deadline.unix_ms(),"indexes":w.record.indexes,
+            "body":serde_json::to_string(&w.record).expect("serializable record")
+        })).collect::<Vec<_>>());
+        self.execute(STORAGE, request).await?;
+        Ok(())
+    }
+    async fn delete_generation(&self, generation: &str) -> Result<usize, Error> {
+        validate_name(generation)?;
+        let mut request = self.request("delete")?;
+        request["generation"] = json!(generation);
+        Ok(self.execute(STORAGE, request).await?.count)
+    }
+    async fn page(
+        &self,
+        index: &str,
+        cursor: Option<&Cursor>,
+        limit: usize,
+    ) -> Result<Page, Error> {
+        validate_name(index)?;
+        if limit == 0 || limit > self.limits.page {
+            return Err(Error::Invalid);
+        }
+        let mut request = self.request("page")?;
+        let now = request["now"].as_u64().ok_or(Error::Invalid)?;
+        let deadline = if let Some(cursor) = cursor {
+            cursor.check(&self.scope, index, now, self.limits)?;
+            cursor.deadline()
+        } else {
+            Deadline::new(now.checked_add(self.limits.ttl_ms).ok_or(Error::Invalid)?)?
+        };
+        request["index"] = json!(index);
+        request["after"] = json!(cursor.map_or("", Cursor::after));
+        request["limit"] = json!(limit);
+        request["cursor_deadline"] = json!(deadline.unix_ms());
+        let reply = self.execute(STORAGE, request).await?;
+        let records: Vec<Record> = reply
+            .items
+            .values()
+            .map(|body| self.decode(body))
+            .collect::<Result<_, _>>()?;
+        if records
+            .iter()
+            .any(|r| r.deadline.unix_ms() <= reply.now || !r.indexes.iter().any(|i| i == index))
+        {
+            return Err(Error::Corrupt);
+        }
+        let next = if records.len() == limit {
+            records
+                .last()
+                .map(|r| Cursor::new(self.scope.clone(), index.into(), r.position(), deadline))
+        } else {
+            None
+        };
+        Ok(Page { records, next })
+    }
+    async fn maintain(&self) -> Result<usize, Error> {
+        Ok(self
+            .execute(STORAGE, self.request("maintain")?)
+            .await?
+            .count)
+    }
+    fn close(&self) {
+        self.status.store(0, Ordering::SeqCst);
+    }
+}

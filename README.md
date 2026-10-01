@@ -1,0 +1,28 @@
+# cvlk — Valkey
+
+Production implementation of [cmmr's storage port](https://github.com/corbet-foss/cmmr)
+and [cthl's Store](https://github.com/corbet-foss/cthl). The service supplies one
+`redis::aio::MultiplexedConnection`; scoped adapters share it. See
+[the implemented contract](docs/CONTRACT.md).
+
+`Valkey::open(network, scope, limits, clock)` returns a checked handle.
+Inspect `warnings()` at startup: persistence enabled or unavailable configuration
+produces a warning, never a persistence-based refusal. The service must present
+these warnings. No configuration is changed. `reopen()` verifies a fenced handle
+and returns current warnings before callers reconcile uncertain writes.
+
+Candidates surveyed: [redis-rs](https://github.com/redis-rs/redis-rs),
+[Valkey GLIDE](https://github.com/valkey-io/valkey-glide) and
+[Fred](https://github.com/aembke/fred.rs). redis-rs supplies a small Rust-native,
+async multiplexed connection and Lua scripts without adding a second pool or
+runtime. [Valkey expiry](https://valkey.io/commands/set/) and scripts supply atomic
+record/index transitions. The old cfrm `discovery_valkey.rs` COMMIT/FETCH mechanism
+informed the live reads, atomic index updates and shared connection; its SQL
+authority, domain checks and connection creation are deliberately left with their
+owners. Existing cthl defines quota policy; this adapter implements its atomic
+GCRA storage operation with shared backend time and differential tests.
+
+Real disposable Valkey CI runs the single cmmr conformance suite, faults,
+contention, expiry, configuration tests, throttle vectors and a 2,000-record load
+exercise. This is a native server adapter; devices use cmmr's wasm-compatible port.
+No service deployment or registry publication.

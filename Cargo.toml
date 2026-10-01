@@ -1,0 +1,23 @@
+[package]
+name = "cvlk"
+version = "0.1.0"
+edition = "2024"
+description = "Valkey adapter for expiring records and atomic throttle storage"
+license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+repository = "https://github.com/corbet-foss/cvlk"
+publish = false
+
+[dependencies]
+cmmr = { git = "https://github.com/corbet-foss/cmmr", rev = "8ae6a60d7d88c85e121a6cee292ea149afbd59b0" }
+cthl = { git = "https://github.com/corbet-foss/cthl", rev = "a41533a255cefc0757078205bff87c03e6c7bbbe" }
+redis = { version = "1", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "script"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time", "sync"] }
+
+[dev-dependencies]
+cmmr = { git = "https://github.com/corbet-foss/cmmr", rev = "8ae6a60d7d88c85e121a6cee292ea149afbd59b0", features = ["conformance"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints.rust]
+unsafe_code = "forbid"
