@@ -7,9 +7,10 @@ end
 local info = redis.call('INFO', 'server')
 if not string.find(info, 'run_id:' .. q.run_id, 1, true) then return result('unavailable') end
 if not string.find(redis.call('INFO','memory'),'maxmemory_policy:noeviction',1,true) then return result('unavailable') end
+local function operation()
 local t = redis.call('TIME')
 local server_now = tonumber(t[1])*1000 + math.floor(tonumber(t[2])/1000)
-local now = math.max(q.now, server_now)
+local now = server_now
 local p = q.prefix
 local meta = KEYS[1]
 local ledger = p .. ':live'
@@ -22,14 +23,14 @@ local raw = redis.call('GET',meta)
 local old = raw and cjson.decode(raw) or nil
 local config = cjson.encode(q.limits)
 if old and old.config ~= config then return result('invalid') end
-if old and q.now < old.clock then return result('clock') end
+if old and now < old.clock then return result('clock') end
 local ceiling = old and old.ceiling or 0
 local function observe()
   -- Even the clock/config fence expires. Reading never extends retention.
-  -- A caller clock can lead server TIME. Preserve its high-water mark until
-  -- the original physical TTL, otherwise moving that clock back revives bodies.
+  -- The shared server clock governs every handle; client clock ordering never
+  -- creates a lease or a false regression across concurrent requests.
   if ceiling > server_now then
-    redis.call('SET',meta,cjson.encode({config=config,clock=q.now,ceiling=ceiling}),'PXAT',ceiling)
+    redis.call('SET',meta,cjson.encode({config=config,clock=now,ceiling=ceiling}),'PXAT',ceiling)
   end
 end
 local function pos(r) return string.format('%016.0f',r.deadline) .. ':' .. r.key end
@@ -41,19 +42,26 @@ local function load(key)
   if not kind(name,'string') then error('corrupt') end
   local body=redis.call('GET',name)
   if not body then return nil end
-  if #body > q.limits.value_bytes*4 + (q.limits.indexes_per_record+2)*256+2048 then error('corrupt') end
+  if #body > math.ceil(q.limits.value_bytes/3)*4 + (q.limits.indexes_per_record+2)*132+512 then error('corrupt') end
   local r=cjson.decode(body)
   if type(r.key)~='string' or r.key~=key or type(r.deadline)~='number' or type(r.generation)~='string'
-    or type(r.indexes)~='table' or type(r.revision)~='string' or type(r.body)~='string' then error('corrupt') end
-  local inner=cjson.decode(r.body)
-  if inner.key~=r.key or inner.generation~=r.generation or inner.deadline~=r.deadline
-    or type(inner.revision)~='table' or #inner.revision~=16 or type(inner.indexes)~='table'
-    or #inner.indexes~=#r.indexes then error('corrupt') end
-  local revision='';for _,b in ipairs(inner.revision) do revision=revision..string.format('%02x',b) end
-  if revision~=r.revision then error('corrupt') end
-  for n,i in ipairs(inner.indexes) do if i~=r.indexes[n] then error('corrupt') end end
+    or type(r.indexes)~='table' or type(r.revision)~='string' or type(r.value)~='string'
+    or #r.revision~=32 or not string.match(r.revision,'^[0-9a-f]+$')
+    or #r.indexes>q.limits.indexes_per_record or #r.value>math.ceil(q.limits.value_bytes/3)*4 then error('corrupt') end
+  for n,i in pairs(r.indexes) do
+    if type(n)~='number' or n<1 or n>#r.indexes or type(i)~='string' then error('corrupt') end
+  end
   if r.deadline<=now then return nil end
   return r
+end
+local function body(r)
+  -- Lua cjson encodes an empty table as an object. Omit the empty optional
+  -- index list on the reply; the typed Rust record defaults it to an empty Vec.
+  local indexes=r.indexes
+  if #indexes==0 then r.indexes=nil end
+  local encoded=cjson.encode(r)
+  r.indexes=indexes
+  return encoded
 end
 local function check_indexes(r)
   if not r then return true end
@@ -101,7 +109,7 @@ if q.mode=='cas' then
   end
 elseif q.mode=='get' then
   local r=load(q.key)
-  if r then items[pos(r)]=r.body end
+  if r then items[pos(r)]=body(r) end
 elseif q.mode=='page' then
   if q.cursor_deadline<=now then return result('expired') end
   local index=p..':i:'..q.index
@@ -115,7 +123,7 @@ elseif q.mode=='page' then
     if r then
       local found=false;for _,i in ipairs(r.indexes) do if i==q.index then found=true end end
       if not found then return result('corrupt') end
-      items[position]=r.body
+      items[position]=body(r)
     end
   end
 elseif q.mode=='delete' then
@@ -139,3 +147,8 @@ elseif q.mode=='maintain' then
 else return result('invalid') end
 observe()
 return result('ok',{items=items,count=count,now=now})
+
+end
+local ok, response = pcall(operation)
+if not ok then return result('corrupt') end
+return response

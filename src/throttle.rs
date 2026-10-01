@@ -4,6 +4,8 @@ use std::{num::NonZeroUsize, time::Duration};
 /// cthl's distributed Store over the same supplied Valkey connection and scope.
 /// Rate state is separate from application records and cannot be deleted through
 /// generation operations. Retention is bounded by the scoped maximum TTL.
+/// Keys must be opaque keyed hashes supplied by the quota owner. Never pass an
+/// address, raw IP, member pseudonym, or another reversible identity here.
 pub struct ThrottleStore<N, C> {
     store: Arc<Valkey<N, C>>,
     capacity: usize,
@@ -40,7 +42,7 @@ impl<N: Network, C: Clock> cthl::Store for ThrottleStore<N, C> {
         let reply = self
             .store
             .execute(
-                include_str!("throttle.lua"),
+                THROTTLE,
                 json!({
                     "key":format!("{}:{}",hex(request.action().as_bytes()),hex(request.key())),
                     "interval":pair(interval),"full":pair(full),"tolerance":pair(tolerance),

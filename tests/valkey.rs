@@ -83,13 +83,41 @@ impl Network for FaultNetwork {
                     10 | 13 => body.deadline = Deadline::new(1).unwrap(),
                     _ => body.indexes = vec!["other".into()],
                 }
-                value["items"] = serde_json::json!({"item":serde_json::to_string(&body).unwrap()});
+                value["items"] = serde_json::json!({"item":wire_body(&body)});
             }
             12 => value["decision"] = "unknown".into(),
+            15..=17 => {
+                let record = write("entry", "g", 1, value["now"].as_u64().unwrap() + 5000).record;
+                let mut body: serde_json::Value =
+                    serde_json::from_str(&wire_body(&record)).unwrap();
+                match mode {
+                    15 => body["revision"] = "z".into(),
+                    16 => body["revision"] = "ab".into(),
+                    _ => body["value"] = "!".into(),
+                }
+                value["items"] = serde_json::json!({"item":body.to_string()});
+            }
             _ => {}
         }
         Ok(value.to_string())
     }
+}
+fn wire_body(record: &Record) -> String {
+    serde_json::json!({"key":record.key,"generation":record.generation,
+        "revision":data_encoding::HEXLOWER.encode(&record.revision.0),
+        "deadline":record.deadline,"value":data_encoding::BASE64URL_NOPAD.encode(&record.value),
+        "indexes":record.indexes})
+    .to_string()
+}
+fn controlled(
+    connection: redis::aio::MultiplexedConnection,
+    clock: TestClock,
+) -> Arc<ControlledTime> {
+    Arc::new(ControlledTime {
+        real: RedisNetwork::new(connection.clone(), Duration::from_secs(5)).unwrap(),
+        connection,
+        clock,
+    })
 }
 // Reconnect to the actual disposable backend so run-id changes are observable.
 struct Reconnecting;
@@ -154,10 +182,11 @@ async fn real_backend_acceptance() {
     config(&mut connection, "appendonly", "no").await;
     config(&mut connection, "maxmemory-policy", "noeviction").await;
     let real = Arc::new(RedisNetwork::new(connection.clone(), Duration::from_secs(5)).unwrap());
-    let start = unix_ms() + 120_000;
-    let clock = TestClock::new(start);
+    let start = unix_ms();
+    let clock = TestClock::new(start + 120_000);
+    let shared_time = controlled(connection.clone(), clock.clone());
     let a = Valkey::open(
-        real.clone(),
+        shared_time.clone(),
         Scope::new("a", "suite").unwrap(),
         limits(),
         clock.clone(),
@@ -165,7 +194,7 @@ async fn real_backend_acceptance() {
     .await
     .unwrap();
     let b = Valkey::open(
-        real.clone(),
+        shared_time.clone(),
         Scope::new("b", "suite").unwrap(),
         limits(),
         clock.clone(),
@@ -187,7 +216,7 @@ async fn real_backend_acceptance() {
     .unwrap();
     assert_eq!(persistent.warnings(), &[Warning::PersistenceEnabled]);
     persistent
-        .compare_exchange(&[write("record", "g", 1, start + 5000)])
+        .compare_exchange(&[write("record", "g", 1, start + 30_000)])
         .await
         .unwrap();
     let health = real.health().await.unwrap();
@@ -201,6 +230,10 @@ async fn real_backend_acceptance() {
     config(&mut connection, "appendonly", "no").await;
     config(&mut connection, "maxmemory-policy", "allkeys-lru").await;
     assert!(real.health().await.is_err());
+    assert!(matches!(
+        real.inspect().await,
+        Err(cvlk::StartupError::UnsafeEvictionPolicy)
+    ));
     config(&mut connection, "maxmemory-policy", "noeviction").await;
 
     // Managed-service ACLs can hide CONFIG while INFO still proves no eviction.
@@ -233,7 +266,7 @@ async fn real_backend_acceptance() {
     .unwrap();
     assert_eq!(unknown.warnings(), &[Warning::PersistenceUnknown]);
     unknown
-        .compare_exchange(&[write("record", "g", 1, start + 5000)])
+        .compare_exchange(&[write("record", "g", 1, start + 30_000)])
         .await
         .unwrap();
 
@@ -248,11 +281,25 @@ async fn real_backend_acceptance() {
         .await
         .unwrap(),
     );
+    let skew = Arc::new(
+        Valkey::open(
+            real.clone(),
+            Scope::new("race", "suite").unwrap(),
+            limits(),
+            TestClock::new(start - 5),
+        )
+        .await
+        .unwrap(),
+    );
     let mut joins = Vec::new();
     for n in 1..=32 {
-        let race = race.clone();
+        let race = if n % 2 == 0 {
+            race.clone()
+        } else {
+            skew.clone()
+        };
         joins.push(tokio::spawn(async move {
-            race.compare_exchange(&[write("entry", "g", n, start + 5000)])
+            race.compare_exchange(&[write("entry", "g", n, start + 30_000)])
                 .await
         }));
     }
@@ -283,7 +330,7 @@ async fn real_backend_acceptance() {
     );
     assert_eq!(
         store
-            .compare_exchange(&[write("lost", "g", 1, start + 5000)])
+            .compare_exchange(&[write("lost", "g", 1, start + 30_000)])
             .await,
         Err(Error::Unavailable)
     );
@@ -297,7 +344,7 @@ async fn real_backend_acceptance() {
     faults.mode.store(2, Ordering::SeqCst);
     assert_eq!(
         store
-            .compare_exchange(&[write("absent", "g", 2, start + 5000)])
+            .compare_exchange(&[write("absent", "g", 2, start + 30_000)])
             .await,
         Err(Error::Unavailable)
     );
@@ -309,7 +356,7 @@ async fn real_backend_acceptance() {
         let store = store.clone();
         tokio::spawn(async move {
             store
-                .compare_exchange(&[write("cancel", "g", 3, start + 5000)])
+                .compare_exchange(&[write("cancel", "g", 3, start + 30_000)])
                 .await
         })
     };
@@ -321,6 +368,51 @@ async fn real_backend_acceptance() {
     store.reopen().await.unwrap();
     assert!(store.get("cancel").await.unwrap().is_some());
 
+    // Losing an idempotent read/cleanup/quota reply never takes the store offline.
+    for mode in 0..4 {
+        faults.mode.store(3, Ordering::SeqCst);
+        let target = store.clone();
+        let pending = tokio::spawn(async move {
+            match mode {
+                0 => {
+                    target.get("lost").await.unwrap();
+                }
+                1 => {
+                    target.page("visible", None, 2).await.unwrap();
+                }
+                2 => {
+                    target.maintain().await.unwrap();
+                }
+                _ => {
+                    let backend =
+                        ThrottleStore::new(target, NonZeroUsize::new(2).unwrap()).unwrap();
+                    let quota = cthl::Throttle::new(
+                        "fault",
+                        [("send", cthl::Limit::new(1, Duration::from_secs(1)).unwrap())],
+                        backend,
+                    )
+                    .unwrap();
+                    let _ = quota.check(b"opaque-key", "send").await.unwrap();
+                }
+            }
+        });
+        faults.committed.notified().await;
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        assert_eq!(store.state(), State::Ready);
+        faults.mode.store(0, Ordering::SeqCst);
+        assert!(store.get("lost").await.unwrap().is_some());
+    }
+    faults.mode.store(3, Ordering::SeqCst);
+    let target = store.clone();
+    let pending = tokio::spawn(async move { target.delete_generation("missing").await });
+    faults.committed.notified().await;
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    assert_eq!(store.state(), State::Unavailable);
+    faults.mode.store(0, Ordering::SeqCst);
+    store.reopen().await.unwrap();
+
     // Corrupt index type refuses the entire batch, leaving the old record intact.
     redis::cmd("SET")
         .arg("cvlk:v1:{fault:suite}:i:broken")
@@ -330,11 +422,11 @@ async fn real_backend_acceptance() {
         .query_async::<()>(&mut connection)
         .await
         .unwrap();
-    let mut bad = write("bad", "g", 4, start + 5000);
+    let mut bad = write("bad", "g", 4, start + 30_000);
     bad.record.indexes = vec!["broken".into()];
     assert_eq!(
         store
-            .compare_exchange(&[write("orphan", "g", 5, start + 5000), bad])
+            .compare_exchange(&[write("orphan", "g", 5, start + 30_000), bad])
             .await,
         Err(Error::Unavailable)
     );
@@ -343,9 +435,10 @@ async fn real_backend_acceptance() {
     assert!(store.get("lost").await.unwrap().is_some());
 
     // Explicit maintenance removes expired logical capacity before native TTL.
-    let cleanup_clock = TestClock::new(start);
+    let cleanup_start = unix_ms() + 120_000;
+    let cleanup_clock = TestClock::new(cleanup_start);
     let cleanup = Valkey::open(
-        real.clone(),
+        controlled(connection.clone(), cleanup_clock.clone()),
         Scope::new("maintenance", "suite").unwrap(),
         limits(),
         cleanup_clock.clone(),
@@ -354,10 +447,15 @@ async fn real_backend_acceptance() {
     .unwrap();
     assert_eq!(cleanup.maintain().await.unwrap(), 0);
     cleanup
-        .compare_exchange(&[write("entry", "g", 1, start + 1)])
+        .compare_exchange(&[write("entry", "g", 1, cleanup_start + 1)])
         .await
         .unwrap();
-    cleanup_clock.set(start + 1);
+    // A live anchor keeps the shared clock fence in scope while the first
+    // record expires. Physical PXAT remains owned by the actual primary.
+    let mut anchor = write("anchor", "anchor", 2, cleanup_start + 10);
+    anchor.record.indexes.clear();
+    cleanup.compare_exchange(&[anchor]).await.unwrap();
+    cleanup_clock.set(cleanup_start + 1);
     assert_eq!(cleanup.maintain().await.unwrap(), 1);
     assert_eq!(cleanup.maintain().await.unwrap(), 0);
     assert!(cleanup.get("entry").await.unwrap().is_none());
@@ -370,11 +468,11 @@ async fn real_backend_acceptance() {
             .is_empty()
     );
 
-    // The physical payload still has its original future PXAT deadline. A
-    // regressing caller clock must not make that logically expired body live.
-    cleanup_clock.set(start);
+    // Regressing the controlled primary clock while another live record retains
+    // the scope fence must not revive the expired record.
+    cleanup_clock.set(cleanup_start);
     assert_eq!(cleanup.get("entry").await, Err(Error::ClockRegression));
-    cleanup_clock.set(start + 1);
+    cleanup_clock.set(cleanup_start + 1);
     assert!(cleanup.get("entry").await.unwrap().is_none());
 
     // Native automatic expiration, without application maintenance or a read.
@@ -410,8 +508,9 @@ async fn real_backend_acceptance() {
     .unwrap();
     assert!(fresh.get("entry").await.unwrap().is_none());
     boundary_vectors(connection.clone(), start).await;
-    throttle_vectors(connection.clone(), start).await;
-    load_test(real.clone(), start).await;
+    throttle_vectors(connection.clone(), unix_ms() + 120_000).await;
+    load_test(real.clone(), unix_ms()).await;
+    maximum_page(real.clone()).await;
     let reconnecting = Valkey::open(
         Arc::new(Reconnecting),
         Scope::new("restart-check", "suite").unwrap(),
@@ -420,6 +519,24 @@ async fn real_backend_acceptance() {
     )
     .await
     .unwrap();
+    let restart_at = unix_ms();
+    let persistent = Valkey::open(
+        real.clone(),
+        Scope::new("restore", "old-rollout").unwrap(),
+        limits(),
+        TestClock::new(restart_at),
+    )
+    .await
+    .unwrap();
+    persistent
+        .compare_exchange(&[write("entry", "g", 1, restart_at + 50_000)])
+        .await
+        .unwrap();
+    config(&mut connection, "save", "60 1").await;
+    redis::cmd("SAVE")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
     // Actual disposable backend restart, never a deployed service.
     let container =
         std::env::var("VALKEY_CONTAINER").expect("CI supplies its disposable service ID");
@@ -437,6 +554,26 @@ async fn real_backend_acceptance() {
     assert_eq!(reconnecting.state(), State::Unavailable);
     assert_eq!(reconnecting.reopen().await, Err(Error::Unavailable));
     let reconnected = Arc::new(RedisNetwork::new(connect().await, Duration::from_secs(5)).unwrap());
+    let reused = Valkey::open(
+        reconnected.clone(),
+        Scope::new("restore", "old-rollout").unwrap(),
+        limits(),
+        TestClock::new(unix_ms()),
+    )
+    .await
+    .unwrap();
+    // This is the documented deployment error: reusing a saved incarnation can
+    // expose still-live bytes. No record is admission or authority by itself.
+    assert!(reused.get("entry").await.unwrap().is_some());
+    let fresh = Valkey::open(
+        reconnected.clone(),
+        Scope::new("restore", "new-rollout").unwrap(),
+        limits(),
+        TestClock::new(unix_ms()),
+    )
+    .await
+    .unwrap();
+    assert!(fresh.get("entry").await.unwrap().is_none());
     let restarted = Valkey::open(
         reconnected,
         Scope::new("race", "after-restart").unwrap(),
@@ -553,7 +690,7 @@ async fn load_test(network: Arc<RedisNetwork>, start: u64) {
                     &format!("key-{:04}", batch * 100 + n),
                     "load",
                     1,
-                    start + 5000,
+                    start + 30_000,
                 )
             })
             .collect();
@@ -576,6 +713,59 @@ async fn load_test(network: Arc<RedisNetwork>, start: u64) {
         "2000 records: atomic write, index traversal and deletion in {:?}",
         timer.elapsed()
     );
+}
+
+async fn maximum_page(network: Arc<RedisNetwork>) {
+    // Two largest legal values exercise the configured 4 MiB wire-work bound.
+    // This bounded contract vector is not the separate Crow scale benchmark.
+    let mut caps = limits();
+    caps.value_bytes = 1_048_576;
+    caps.batch = 2;
+    let start = unix_ms();
+    let store = Valkey::open(
+        network.clone(),
+        Scope::new("largest", "suite").unwrap(),
+        caps,
+        TestClock::new(start),
+    )
+    .await
+    .unwrap();
+    let mut writes = vec![
+        write("a", "g", 1, start + 30_000),
+        write("b", "g", 2, start + 30_000),
+    ];
+    for write in &mut writes {
+        write.record.value = vec![255; caps.value_bytes];
+    }
+    let timer = Instant::now();
+    store.compare_exchange(&writes).await.unwrap();
+    let page = store.page("visible", None, 2).await.unwrap();
+    assert_eq!(page.records.len(), 2);
+    assert_eq!(page.records[0].value, writes[0].record.value);
+    assert_eq!(page.records[1].value, writes[1].record.value);
+    assert!(timer.elapsed() < Duration::from_secs(5));
+    store.delete_generation("g").await.unwrap();
+    let mut unindexed = write("unindexed", "g", 3, start + 30_000);
+    unindexed.record.indexes.clear();
+    store
+        .compare_exchange(std::slice::from_ref(&unindexed))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get("unindexed").await.unwrap(),
+        Some(unindexed.record)
+    );
+    caps.page = 4;
+    assert!(matches!(
+        Valkey::open(
+            network,
+            Scope::new("too-wide", "suite").unwrap(),
+            caps,
+            TestClock::new(start)
+        )
+        .await,
+        Err(Error::Invalid)
+    ));
 }
 
 async fn boundary_vectors(connection: redis::aio::MultiplexedConnection, start: u64) {
@@ -640,7 +830,7 @@ async fn boundary_vectors(connection: redis::aio::MultiplexedConnection, start: 
     assert_eq!(store.reopen().await, Err(Error::Closed));
     clock.set(start);
     assert_eq!(store.get("entry").await, Err(Error::Closed));
-    for mode in (4..=11).chain([13, 14]) {
+    for mode in (4..=11).chain([13, 14, 15, 16, 17]) {
         let faults = Arc::new(FaultNetwork {
             real: RedisNetwork::new(connection.clone(), Duration::from_secs(5)).unwrap(),
             mode: AtomicU8::new(mode),
@@ -691,7 +881,7 @@ async fn boundary_vectors(connection: redis::aio::MultiplexedConnection, start: 
     .await
     .unwrap();
     first
-        .compare_exchange(&[write("entry", "g", 1, start + 5000)])
+        .compare_exchange(&[write("entry", "g", 1, start + 30_000)])
         .await
         .unwrap();
     let changed = Valkey::open(

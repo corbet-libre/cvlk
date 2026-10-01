@@ -1,11 +1,24 @@
 use cmmr::Error;
-use std::{collections::BTreeMap, fmt, future::Future, time::Duration};
+use std::{collections::BTreeMap, fmt, future::Future, sync::LazyLock, time::Duration};
+
+static STORAGE_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(crate::STORAGE));
+static THROTTLE_SCRIPT: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(crate::THROTTLE));
 
 /// Diagnostics carry only configuration classes, never connection credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Warning {
     PersistenceEnabled,
     PersistenceUnknown,
+}
+/// Startup-only operator diagnostics, without addresses or backend response text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupError {
+    Unavailable,
+    UnsupportedTopology,
+    UnsafeEvictionPolicy,
+    InvalidServerIdentity,
 }
 #[derive(Clone)]
 pub struct Health {
@@ -70,8 +83,9 @@ impl fmt::Debug for RedisNetwork {
         f.write_str("RedisNetwork([REDACTED])")
     }
 }
-impl Network for RedisNetwork {
-    async fn health(&self) -> Result<Health, Error> {
+impl RedisNetwork {
+    /// Explicit startup/maintenance diagnostics. Ordinary operations do not probe.
+    pub async fn inspect(&self) -> Result<Health, StartupError> {
         let mut connection = self.connection.clone();
         let info: String = tokio::time::timeout(
             self.timeout,
@@ -81,8 +95,8 @@ impl Network for RedisNetwork {
                 .query_async(&mut connection),
         )
         .await
-        .map_err(|_| Error::Unavailable)?
-        .map_err(|_| Error::Unavailable)?;
+        .map_err(|_| StartupError::Unavailable)?
+        .map_err(|_| StartupError::Unavailable)?;
         let run_id = validate_info(&info)?;
         let warnings = match (self.config("save").await, self.config("appendonly").await) {
             (Ok(save), Ok(aof)) if save.is_empty() && aof == "no" => vec![],
@@ -91,6 +105,11 @@ impl Network for RedisNetwork {
         };
         Ok(Health { run_id, warnings })
     }
+}
+impl Network for RedisNetwork {
+    async fn health(&self) -> Result<Health, Error> {
+        self.inspect().await.map_err(|_| Error::Unavailable)
+    }
     async fn invoke(
         &self,
         script: &'static str,
@@ -98,12 +117,18 @@ impl Network for RedisNetwork {
         request: &str,
     ) -> Result<String, Error> {
         let mut connection = self.connection.clone();
+        let other;
+        let cached = if script == crate::STORAGE {
+            &*STORAGE_SCRIPT
+        } else if script == crate::THROTTLE {
+            &*THROTTLE_SCRIPT
+        } else {
+            other = redis::Script::new(script);
+            &other
+        };
         tokio::time::timeout(
             self.timeout,
-            redis::Script::new(script)
-                .key(key)
-                .arg(request)
-                .invoke_async(&mut connection),
+            cached.key(key).arg(request).invoke_async(&mut connection),
         )
         .await
         .map_err(|_| Error::Unavailable)?
@@ -112,22 +137,29 @@ impl Network for RedisNetwork {
 }
 
 // Shared parsing of the actual server INFO response and damaged-response tests.
-fn validate_info(info: &str) -> Result<String, Error> {
+fn validate_info(info: &str) -> Result<String, StartupError> {
+    // This multi-key atomic adapter requires one primary, never cluster mode.
+    if !info
+        .lines()
+        .any(|line| line.trim() == "server_mode:standalone")
+    {
+        return Err(StartupError::UnsupportedTopology);
+    }
     let run_id = info
         .lines()
         .find_map(|line| line.strip_prefix("run_id:"))
-        .ok_or(Error::Unavailable)?
+        .ok_or(StartupError::InvalidServerIdentity)?
         .trim()
         .to_owned();
     if run_id.len() != 40 || !run_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::Unavailable);
+        return Err(StartupError::InvalidServerIdentity);
     }
     // Evicting recovering throttle buckets would manufacture quota.
     if !info
         .lines()
         .any(|line| line.trim() == "maxmemory_policy:noeviction")
     {
-        return Err(Error::Unavailable);
+        return Err(StartupError::UnsafeEvictionPolicy);
     }
     Ok(run_id)
 }

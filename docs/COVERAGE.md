@@ -1,7 +1,7 @@
 # Coverage contract
 
 CI targets 100% of reachable production lines and branches. Stable Rust runs
-the existing native and wasm checks. Nightly Rust is used only for LLVM branch
+the real native server checks. Nightly Rust is used only for LLVM branch
 instrumentation, which currently requires it. Both jobs use the same resolved
 Cargo.lock snapshot; all build and test commands after resolution use --locked.
 
@@ -13,8 +13,7 @@ code. No production source exclusions are currently approved.
 
 A failing gate is missing evidence, not permission to lower the threshold or
 change domain behavior. Add meaningful failure and round-trip tests. Document
-any genuinely unreachable defensive branch precisely before excluding it. Native
-coverage does not establish browser execution; keep the actual wasm vectors.
+any genuinely unreachable defensive branch precisely before excluding it. This server adapter makes no browser coverage claim.
 
 First-party dependencies follow main. Their resolved full revisions remain in
 Cargo.lock, with exactly one source per first-party crate. Dependabot maintains
@@ -39,3 +38,11 @@ representation. Storage validation never reparses its own freshly constructed
 JSON to recover time. A page deadline adds at most 31,536,000,000 to at most
 2^53 - 1, which cannot overflow u64; Deadline still refuses values outside the
 supported range. The public tests exercise that upper-bound refusal.
+
+The revised guard also compares every emitted line number and zero/nonzero hit
+with LLVM's annotated text from the same run. Raw JSON fixes file, branch and
+summary inventories; omitted, duplicated or forged line records refuse.
+The reviewed Valkey correction is measured on actual disposable backend vectors,
+including persisted restart, client-clock skew and maximum binary page cost.
+Lua execution is tested through the primary; Rust coverage totals do not claim
+Lua source instrumentation or production scale qualification.

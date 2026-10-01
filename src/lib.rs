@@ -5,8 +5,8 @@ mod throttle;
 pub use cmmr;
 use cmmr::*;
 pub use cthl;
-pub use network::{Health, Network, RedisNetwork, Warning};
-use serde::Deserialize;
+pub use network::{Health, Network, RedisNetwork, StartupError, Warning};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -17,6 +17,9 @@ use std::{
     },
 };
 pub use throttle::ThrottleStore;
+
+pub(crate) const THROTTLE: &str = include_str!("throttle.lua");
+const MAX_WIRE_WORK_BYTES: usize = 4 * 1024 * 1024;
 
 const STORAGE: &str = include_str!("storage.lua");
 
@@ -35,7 +38,8 @@ impl Drop for Flight<'_> {
 }
 
 /// One scoped adapter. Opening performs Checking; only a verified connection
-/// becomes Ready. Failure or cancellation fences the handle until reopen.
+/// becomes Ready. Only an uncertain CAS or generation deletion fences the
+/// handle on cancellation. Corrupt responses and changed backends always fence.
 pub struct Valkey<N, C> {
     pub(crate) network: Arc<N>,
     clock: C,
@@ -60,6 +64,13 @@ impl<N: Network, C: Clock> Valkey<N, C> {
     ) -> Result<Self, Error> {
         Scope::new(scope.community(), scope.incarnation())?;
         let limits = limits.validate()?;
+        // Bound Lua decode work and reply memory before any operation is accepted.
+        // Base64 has constant expansion; metadata includes every bounded name.
+        let wire_record =
+            limits.value_bytes.div_ceil(3) * 4 + (limits.indexes_per_record + 2) * 132 + 512;
+        if wire_record * limits.page.max(limits.batch) > MAX_WIRE_WORK_BYTES {
+            return Err(Error::Invalid);
+        }
         let health = network.health().await?;
         let prefix = format!("cvlk:v1:{{{}:{}}}", scope.community(), scope.incarnation());
         Ok(Self {
@@ -105,12 +116,8 @@ impl<N: Network, C: Clock> Valkey<N, C> {
         }
         let mut flight = Flight {
             state: &self.status,
-            armed: true,
+            armed: matches!(request["mode"].as_str(), Some("cas" | "delete")),
         };
-        let health = self.network.health().await?;
-        if health.run_id != self.run_id {
-            return Err(Error::Unavailable);
-        }
         request["run_id"] = json!(self.run_id);
         request["prefix"] = json!(self.prefix);
         let response = self
@@ -121,8 +128,12 @@ impl<N: Network, C: Clock> Valkey<N, C> {
                 &request.to_string(),
             )
             .await?;
-        let reply: Reply = serde_json::from_str(&response).map_err(|_| Error::Corrupt)?;
+        let reply: Reply = serde_json::from_str(&response).map_err(|_| {
+            self.status.store(2, Ordering::SeqCst);
+            Error::Corrupt
+        })?;
         if reply.code == "corrupt" || reply.code == "unavailable" {
+            self.status.store(2, Ordering::SeqCst);
             return Err(Error::Unavailable);
         }
         flight.armed = false;
@@ -148,7 +159,8 @@ impl<N: Network, C: Clock> Valkey<N, C> {
     }
     fn decode(&self, body: &str) -> Result<Record, Error> {
         let decoded = (|| {
-            let record: Record = serde_json::from_str(body).map_err(|_| Error::Corrupt)?;
+            let wire: WireRecord = serde_json::from_str(body).map_err(|_| Error::Corrupt)?;
+            let record = wire.decode()?;
             record.validate(self.limits).map_err(|_| Error::Corrupt)?;
             Ok(record)
         })();
@@ -156,6 +168,39 @@ impl<N: Network, C: Clock> Valkey<N, C> {
             self.status.store(2, Ordering::SeqCst);
         }
         decoded
+    }
+}
+// Exactly one stored metadata object. Binary payloads never become JSON number
+// arrays or a second nested JSON document inside Lua.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRecord {
+    key: String,
+    generation: String,
+    revision: String,
+    deadline: Deadline,
+    value: String,
+    #[serde(default)]
+    indexes: Vec<String>,
+}
+impl WireRecord {
+    fn decode(self) -> Result<Record, Error> {
+        let revision = data_encoding::HEXLOWER
+            .decode(self.revision.as_bytes())
+            .map_err(|_| Error::Corrupt)?
+            .try_into()
+            .map_err(|_| Error::Corrupt)?;
+        let value = data_encoding::BASE64URL_NOPAD
+            .decode(self.value.as_bytes())
+            .map_err(|_| Error::Corrupt)?;
+        Ok(Record {
+            key: self.key,
+            generation: self.generation,
+            revision: Revision(revision),
+            deadline: self.deadline,
+            value,
+            indexes: self.indexes,
+        })
     }
 }
 #[derive(Deserialize)]
@@ -211,7 +256,7 @@ impl<N: Network, C: Clock> Store for Valkey<N, C> {
         request["batch"]=json!(batch.iter().map(|w|json!({
             "key":w.record.key,"generation":w.record.generation,"revision":hex(&w.record.revision.0),
             "expected":w.expected.map(|r|hex(&r.0)),"deadline":w.record.deadline.unix_ms(),"indexes":w.record.indexes,
-            "body":serde_json::to_string(&w.record).expect("serializable record")
+            "value":data_encoding::BASE64URL_NOPAD.encode(&w.record.value)
         })).collect::<Vec<_>>());
         self.execute(STORAGE, request).await?;
         Ok(())

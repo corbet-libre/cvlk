@@ -36,3 +36,8 @@ Implement the shared volatile Store and existing Throttle storage port on one se
 Dependency updates follow main and are tested against one CI-resolved lockfile.
 Line and branch coverage target 100%; failures remain blocking. See
 [the coverage contract](docs/COVERAGE.md) for measurement and exclusions.
+
+The shared primary clock owns expiry; read cancellation does not fence service.
+Payloads use bounded base64 wire objects, with a 4 MiB worst-case page/batch budget.
+Deployment incarnation and mutation supervision requirements are in
+[the contract](docs/CONTRACT.md#deployment-incarnation-and-request-supervision).

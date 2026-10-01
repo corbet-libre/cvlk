@@ -14,6 +14,8 @@ jobs:
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
         persist-credentials: false
+    - name: Validate the committed dependency graph
+      run: python3 .github/check-first-party.py
     - uses: dtolnay/rust-toolchain@stable
     - name: Resolve one fresh dependency snapshot
       run: 'cargo update
@@ -37,11 +39,11 @@ jobs:
     timeout-minutes: 20
     services:
       valkey:
-        image: valkey/valkey:8.1
+        image: valkey/valkey:8
         ports:
         - 6379:6379
-        options: --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout
-          3s --health-retries 10
+        options: --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 3s --health-retries
+          10
     env:
       VALKEY_URL: redis://127.0.0.1:6379/
     steps:
@@ -132,16 +134,17 @@ jobs:
 
         cargo llvm-cov --version'
     - name: Measure real native round trips and failure paths
-      run: cargo llvm-cov --locked --workspace --all-features --branch --no-cfg-coverage
-        --no-cfg-coverage-nightly --ignore-filename-regex '/tests/' --json --output-path
-        coverage.json
+      run: cargo llvm-cov --locked --workspace --all-features --branch --no-cfg-coverage --no-cfg-coverage-nightly
+        --ignore-filename-regex '/tests/' --json --output-path coverage.json
       env:
         VALKEY_CONTAINER: ${{ job.services.valkey.id }}
     - name: Retain source-level diagnostics
-      run: cargo llvm-cov report --locked --branch --ignore-filename-regex '/tests/'
-        --lcov --output-path coverage.lcov
+      run: cargo llvm-cov report --locked --branch --ignore-filename-regex '/tests/' --lcov --output-path
+        coverage.lcov
+    - name: Export companion source line inventory
+      run: cargo llvm-cov report --locked --branch --ignore-filename-regex '/tests/' --text > coverage.txt
     - name: Require complete line and branch coverage
-      run: python3 .github/check-coverage.py coverage.lcov coverage.json
+      run: python3 .github/check-coverage.py coverage.lcov coverage.json coverage.txt
     - uses: actions/upload-artifact@v4
       if: always()
       with:
@@ -152,15 +155,17 @@ jobs:
 
           resolver.txt
 
-          coverage.lcov'
+          coverage.lcov
+
+          coverage.txt'
         retention-days: 7
     services:
       valkey:
-        image: valkey/valkey:8.1
+        image: valkey/valkey:8
         ports:
         - 6379:6379
-        options: --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout
-          3s --health-retries 10
+        options: --health-cmd "valkey-cli ping" --health-interval 5s --health-timeout 3s --health-retries
+          10
     env:
       VALKEY_URL: redis://127.0.0.1:6379/
 'on':

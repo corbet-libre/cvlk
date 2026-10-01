@@ -12,6 +12,8 @@ async fn real_info_config_timeout_and_acl_failures() {
         .query_async(&mut admin)
         .await
         .unwrap();
+    assert!(validate_info(&info.replace("server_mode:standalone", "server_mode:cluster")).is_err());
+    assert!(validate_info(&info.replace("server_mode:standalone", "server_mode:unknown")).is_err());
     let valid = validate_info(&info).unwrap();
     assert_eq!(valid.len(), 40);
     assert!(validate_info(&info.replace("run_id:", "run_xx:")).is_err());
