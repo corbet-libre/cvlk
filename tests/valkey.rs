@@ -413,6 +413,56 @@ async fn real_backend_acceptance() {
     faults.mode.store(0, Ordering::SeqCst);
     store.reopen().await.unwrap();
 
+    // A committed generation deletion with a lost reply fences only its scope.
+    let delete_store = Valkey::open(
+        faults.clone(),
+        Scope::new("lost-delete", "suite").unwrap(),
+        limits(),
+        TestClock::new(start),
+    )
+    .await
+    .unwrap();
+    let original = write("replaced", "doomed", 6, start + 30_000);
+    delete_store
+        .compare_exchange(&[
+            write("doomed-a", "doomed", 7, start + 30_000),
+            write("doomed-b", "doomed", 8, start + 30_000),
+            original.clone(),
+        ])
+        .await
+        .unwrap();
+    let mut replacement = write("replaced", "surviving", 9, start + 30_000);
+    replacement.expected = Some(original.record.revision);
+    delete_store
+        .compare_exchange(std::slice::from_ref(&replacement))
+        .await
+        .unwrap();
+    let other_before = store.get("lost").await.unwrap().unwrap();
+    faults.mode.store(1, Ordering::SeqCst);
+    assert_eq!(
+        delete_store.delete_generation("doomed").await,
+        Err(Error::Unavailable)
+    );
+    assert_eq!(delete_store.state(), State::Unavailable);
+    assert_eq!(delete_store.get("replaced").await, Err(Error::Unavailable));
+    assert_eq!(store.state(), State::Ready);
+    faults.mode.store(0, Ordering::SeqCst);
+    assert_eq!(store.get("lost").await.unwrap(), Some(other_before.clone()));
+    delete_store.reopen().await.unwrap();
+    assert_eq!(delete_store.state(), State::Ready);
+    assert_eq!(delete_store.get("doomed-a").await.unwrap(), None);
+    assert_eq!(delete_store.get("doomed-b").await.unwrap(), None);
+    assert_eq!(
+        delete_store.get("replaced").await.unwrap(),
+        Some(replacement.record.clone())
+    );
+    assert_eq!(delete_store.delete_generation("doomed").await.unwrap(), 0);
+    assert_eq!(
+        delete_store.page("visible", None, 2).await.unwrap().records,
+        vec![replacement.record]
+    );
+    assert_eq!(store.get("lost").await.unwrap(), Some(other_before));
+
     // Corrupt index type refuses the entire batch, leaving the old record intact.
     redis::cmd("SET")
         .arg("cvlk:v1:{fault:suite}:i:broken")
