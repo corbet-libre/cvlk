@@ -29,7 +29,33 @@ No service deployment or registry publication.
 
 ## Scope
 
-Implement the shared volatile Store and existing Throttle storage port on one service-supplied Valkey connection, with atomic bounded scripts, expiry and uncertain-write fencing. No member admission, quota policy, persistence fallback, connection credentials or domain registry.
+### Purpose
+
+cvlk provides production storage for the forum's expiring records on managed Valkey.
+
+### Owns
+
+- Implements the `cmmr` storage port over a single supplied Valkey connection: expiring scoped records, atomic revision replacement, and expiry-bound indexes.
+- Implements the `cthl` storage port (ThrottleStore) over the same connection.
+- Reports a warning, without refusing startup, when persistence is enabled or the persistence configuration cannot be inspected.
+
+### Never
+
+- Writes records without a positive, bounded expiry.
+- Revives expired attendance, admits on backend errors, evicts active throttle state to create quota, or treats restored provider data as live authenticated attendance.
+- Changes server configuration or logs record bodies.
+
+### States
+
+- Connection: Closed to Checking to Ready, with a warning when persistence is on or unknown; disconnect, backend error, or ambiguous write moves to Unavailable until reopen and reconciliation.
+- Each key: Absent to Live (revision and deadline) to Expired or Deleted.
+
+### Test obligations
+
+- Startup against disposable Valkey with persistence enabled warns; restricted configuration inspection warns and permits startup.
+- Reads at expiry are absent; concurrent revision races have one winner; atomic batches leave no orphan index; scopes stay isolated.
+- Service or backend restart requires fresh authenticated attendance and never resurrects old generations.
+- Lost replies, cancellation after commit, corruption, and server changes fence the handle.
 
 ## Continuous verification
 
