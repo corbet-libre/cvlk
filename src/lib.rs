@@ -250,6 +250,21 @@ impl<N: Network, C: Clock> Store for Valkey<N, C> {
         }
         Ok(record)
     }
+    async fn check_current(&self, batch: &[Check]) -> Result<(), Error> {
+        let (now, mut request) = self.request("check")?;
+        validate_checks(batch, self.limits, now)?;
+        request["checks"] = json!(
+            batch
+                .iter()
+                .map(|check| json!({
+                    "key": check.key, "revision": hex(&check.revision.0),
+                    "deadline": check.deadline.unix_ms()
+                }))
+                .collect::<Vec<_>>()
+        );
+        self.execute(STORAGE, request).await?;
+        Ok(())
+    }
     async fn compare_exchange(&self, batch: &[Write]) -> Result<(), Error> {
         let (now, mut request) = self.request("cas")?;
         validate_batch(batch, self.limits, now)?;

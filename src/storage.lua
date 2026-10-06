@@ -107,6 +107,13 @@ if q.mode=='cas' then
     for _,i in ipairs(r.indexes) do add(p..':i:'..i,r) end
     ceiling=math.max(ceiling,r.deadline)
   end
+elseif q.mode=='check' then
+  for _,check in ipairs(q.checks) do
+    if check.deadline<=now then return result('expired') end
+    if check.deadline-now>q.limits.ttl_ms then return result('invalid') end
+    local r=load(check.key)
+    if not r or r.revision~=check.revision or r.deadline<check.deadline then return result('conflict') end
+  end
 elseif q.mode=='get' then
   local r=load(q.key)
   if r then items[pos(r)]=body(r) end

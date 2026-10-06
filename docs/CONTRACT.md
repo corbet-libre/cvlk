@@ -123,3 +123,5 @@ After an uncertain mutation, cvtl::reopen rechecks the same run ID and the calle
 reconciles current revisions before resuming. A changed backend instead requires
 the coordinated reset above. No implicit retry, fallback or quota refund exists.
 This documents the required deployment port; a deployed controller is not claimed.
+
+`Store::check_current` atomically checks a bounded set of exact committed revisions and exclusive authority deadlines. It never renews a record, token or index. Missing, changed or expired entries refuse the whole read; Memory holds its existing mutex, and Valkey checks all conditions in one existing primary Lua invocation. The common real-backend conformance scenario exercises successful two-record reads, foreign scopes, mutations, missing rows, invalid bounds and exclusive expiry.

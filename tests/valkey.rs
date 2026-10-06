@@ -588,16 +588,7 @@ async fn real_backend_acceptance() {
         .await
         .unwrap();
     // Actual disposable backend restart, never a deployed service.
-    let container =
-        std::env::var("VALKEY_CONTAINER").expect("CI supplies its disposable service ID");
-    assert!(
-        std::process::Command::new("docker")
-            .args(["restart", &container])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    restart_disposable_backend();
     assert_eq!(race.get("entry").await, Err(Error::Unavailable));
     assert!(race.reopen().await.is_err());
     assert_eq!(reconnecting.get("entry").await, Err(Error::Unavailable));
@@ -633,6 +624,38 @@ async fn real_backend_acceptance() {
     .await
     .unwrap();
     assert!(restarted.get("entry").await.unwrap().is_none());
+}
+
+// Original GitHub service path remains intact. Crow's scoped supervisor owns a
+// real native Valkey process and preserves its private RDB directory on restart.
+fn restart_disposable_backend() {
+    #[cfg(unix)]
+    if let Ok(path) = std::env::var("VALKEY_RESTART_SOCKET") {
+        use std::io::{Read, Write};
+        let mut channel = std::os::unix::net::UnixStream::connect(path).unwrap();
+        channel
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        channel
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        channel.write_all(b"restart\n").unwrap();
+        channel.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        channel.take(32).read_to_end(&mut response).unwrap();
+        assert_eq!(response, b"ready\n");
+        return;
+    }
+    let container =
+        std::env::var("VALKEY_CONTAINER").expect("CI supplies its disposable service ID");
+    assert!(
+        std::process::Command::new("docker")
+            .args(["restart", &container])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 }
 
 async fn throttle_vectors(connection: redis::aio::MultiplexedConnection, start: u64) {
