@@ -107,6 +107,13 @@ if q.mode=='cas' then
     for _,i in ipairs(r.indexes) do add(p..':i:'..i,r) end
     ceiling=math.max(ceiling,r.deadline)
   end
+elseif q.mode=='check' then
+  -- Read-only precondition check: current revision and a live record whose
+  -- deadline covers the requested authority deadline. Nothing is extended.
+  for _,c in ipairs(q.batch) do
+    local existing=load(c.key)
+    if not existing or existing.revision~=c.revision or existing.deadline<c.deadline then return result('conflict') end
+  end
 elseif q.mode=='get' then
   local r=load(q.key)
   if r then items[pos(r)]=body(r) end
