@@ -108,11 +108,11 @@ if q.mode=='cas' then
     ceiling=math.max(ceiling,r.deadline)
   end
 elseif q.mode=='check' then
-  -- Read-only precondition check: current revision and a live record whose
-  -- deadline covers the requested authority deadline. Nothing is extended.
-  for _,c in ipairs(q.batch) do
-    local existing=load(c.key)
-    if not existing or existing.revision~=c.revision or existing.deadline<c.deadline then return result('conflict') end
+  for _,check in ipairs(q.checks) do
+    if check.deadline<=now then return result('expired') end
+    if check.deadline-now>q.limits.ttl_ms then return result('invalid') end
+    local r=load(check.key)
+    if not r or r.revision~=check.revision or r.deadline<check.deadline then return result('conflict') end
   end
 elseif q.mode=='get' then
   local r=load(q.key)

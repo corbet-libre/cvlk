@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 description = "Valkey adapter for expiring records and atomic throttle storage"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
-repository = "https://git.corbet.ch/corbet-foss/cvlk"
+repository = "https://git.corbet.ch/corbet-foss/cvlk.git"
 publish = false
 
 [dependencies]
-cmmr = { git = "https://git.corbet.ch/corbet-foss/cmmr", branch = "main" }
+cmmr = { git = "https://git.corbet.ch/corbet-foss/cmmr.git", branch = "v01" }
 cthl = { git = "https://git.corbet.ch/corbet-foss/cthl", branch = "main" }
 redis = { version = "1", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "script"] }
 serde = { version = "1", features = ["derive"] }
@@ -17,7 +17,7 @@ data-encoding = "2"
 tokio = { version = "1", features = ["time", "sync"] }
 
 [dev-dependencies]
-cmmr = { git = "https://git.corbet.ch/corbet-foss/cmmr", branch = "main", features = ["conformance"] }
+cmmr = { git = "https://git.corbet.ch/corbet-foss/cmmr.git", branch = "v01", features = ["conformance"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints.rust]
