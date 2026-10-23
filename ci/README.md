@@ -1,6 +1,6 @@
 # Original disposable Valkey lifecycle candidate
 
-Source preparation only. No worker job or local Cargo execution has occurred.
+Source preparation only. No CI run has been performed for this change yet.
 The original GitHub workflow remains unchanged, including its real Docker service
 restart. For the proposed Crow native/coverage route, `valkey-run.py` starts a
 real maintained Valkey process on owned loopback and supervises one exact restart
