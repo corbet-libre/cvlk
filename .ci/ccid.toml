@@ -12,10 +12,21 @@ kind = "commands"
 commands = [["cargo", "deny", "--locked", "check", "advisories"]]
 
 [render]
-tool_revision = "e38f347d6941aa105ac4b55a0d4b8fec2ef22433"
+tool_revision = "bd9aff07073185fb0a3503bab331aedefb6d8fd2"
+tool_sha256 = "38c0eadf2a2adb406f83c7d4892bc01a0a10b95671e1e671358e43a257bb5d23"
 
 [jobs.verify]
-scheduler = "crow"
+scheduler = "forgejo"
+runs_on = "heavy"
+events = ["push", "manual"]
 checks = ["verify", "advisories"]
-workflow = "repository-jobs"
+workflow = "ci"
+command = ["bash", ".ci/run-cached.sh"]
+
+[jobs.verify-pr]
+scheduler = "forgejo"
+runs_on = "light"
+events = ["pull_request"]
+checks = ["verify", "advisories"]
+workflow = "pr"
 command = ["bash", ".ci/run-cached.sh"]
