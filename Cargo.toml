@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Valkey adapter for expiring records and atomic throttle storage"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
-repository = "https://git.corbet.ch/corbet-foss/cvlk.git"
+repository = "https://git.corbet.ch/corbet-libre/cvlk.git"
 publish = false
 
 [dependencies]
