@@ -62,7 +62,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "cmmr"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-foss/cmmr.git?branch=main#4e7a53703ccdf75a760af9ad6f4a4b9f429c952e"
+source = "git+https://git.corbet.ch/corbet-foss/cmmr.git?branch=main#20000f4b8f723090657c19776026fa309b4c8509"
 dependencies = [
  "serde",
 ]
@@ -100,7 +100,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 [[package]]
 name = "cthl"
 version = "0.0.0"
-source = "git+https://git.corbet.ch/corbet-foss/cthl?branch=main#9bf449ec8a1848de0d2c990b5a322b08fcd60b7b"
+source = "git+https://git.corbet.ch/corbet-foss/cthl?branch=main#be40a3fecaad7753b22deebed3be306568c6c821"
 dependencies = [
  "governor",
 ]
