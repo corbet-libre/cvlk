@@ -31,3 +31,6 @@ workflow = "pr"
 command = ["bash", ".ci/run-cached.sh"]
 
 [check_shell]
+
+[security]
+dependencies = "cargo-deny"
